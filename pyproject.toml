@@ -28,7 +28,7 @@ packages = [
 icsbom = 'icsbom:main'
 
 [tool.poetry.dependencies]
-ics_sbom_libs = ">=1.2.1"
+ics_sbom_libs = ">=1.3.2"
 python = "^3.10"
 rich = "*"
 rich-argparse = "*"

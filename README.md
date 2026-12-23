@@ -44,6 +44,12 @@ It then uses that data to check the provided sbom file and give you a Vulnerabil
 
 `-s`, `--skip-db-update`
  - This option will skip the database update and go right to scanning the file using the existing database.
+ - If the existing database has not finished its initial download, the scan is refused because results
+   can silently miss vulnerabilities.
+
+`--allow-incomplete-db`
+ - With `-s`, scan anyway even if the database has not finished its initial download.
+ - Results can silently miss vulnerabilities.
 
 `--filter_file` `FILTER_FILE`
  - Override the builtin filters with the contents of `FILTER_FILE`
