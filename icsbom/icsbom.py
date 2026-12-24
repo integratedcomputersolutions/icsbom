@@ -81,6 +81,11 @@ parser.add_argument(
 )
 parser.add_argument("-s", "--skip-db-update", action="store_true", help="Skip database update")
 parser.add_argument(
+    "--allow-incomplete-db",
+    action="store_true",
+    help="With -s, allow scanning against an incomplete NVD cache. The scan may silently miss vulnerabilities.",
+)
+parser.add_argument(
     "-l",
     "--lookup",
     action="append",
@@ -645,6 +650,23 @@ def main():
 
     if args.update_db_only:
         return
+
+    if args.skip_db_update and not args.allow_incomplete_db:
+        incomplete = [src for src in ("cve", "cpe") if not db.is_download_complete(src)]
+        if incomplete:
+            for source in incomplete:
+                print(
+                    f"[red][b]ERROR:[/b] NVD {source.upper()} database is incomplete: "
+                    "its initial download never finished.[/]",
+                    flush=True,
+                )
+            print(
+                "Scanning an incomplete cache can silently miss vulnerabilities. "
+                "Re-run without [b]-s/--skip-db-update[/] to finish the update, "
+                "or pass [b]--allow-incomplete-db[/] to scan anyway.",
+                flush=True,
+            )
+            return 1
 
     if not args.file and len(args.lookup) == 0:
         print("[red][b]ERROR:[/b] missing the input file `-f` or lookups `-l`.[/]", flush=True)
