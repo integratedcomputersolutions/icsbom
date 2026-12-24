@@ -5,11 +5,11 @@ on:
     paths-ignore:
       - 'README.md'
       - '.gitignore'
-    branches: [ main ]
+    branches: [ main, v2 ]
     tags:
       - 'v*'
   pull_request:
-    branches: [ main ]
+    branches: [ main, v2 ]
 jobs:
   prebuild:
     name: Job Info

@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "icsbom"
-version = "1.2.0"
+version = "2.0.0"
 description = "icsbom is a tool developed by Integrated Computer Solutions (ICS) for converting Software Bill of Materials (SBoM) into a Vex File."
 ### Poetry apparently doesn't support multiline descriptions.
 #"""
