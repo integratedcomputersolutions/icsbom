@@ -53,6 +53,23 @@ jobs:
     - uses: actions/setup-python@v5
       with:
         python-version: '3.10'
+    - name: Use the ics-sbom-libs v2 branch for development builds
+      if: >-
+        (github.event_name == 'pull_request' && github.base_ref == 'v2') ||
+        github.ref == 'refs/heads/v2'
+      run: |
+        python3 - <<'PY'
+        import re
+        from pathlib import Path
+
+        p = Path("pyproject.toml")
+        s = p.read_text()
+        dep = 'ics_sbom_libs = { git = "https://github.com/integratedcomputersolutions/ics-sbom-libs.git", branch = "v2" }'
+        s2, n = re.subn(r'^ics_sbom_libs = "[^"]*"$', dep, s, flags=re.M)
+        assert n == 1, f"expected exactly 1 dependency line, replaced {n}"
+        p.write_text(s2)
+        print("Using development ics-sbom-libs:", dep)
+        PY
     - name: Install dependencies
       run: |
         sudo apt update -qqq > /dev/null
