@@ -720,7 +720,11 @@ def main():
     finish_time = time.time()
     parse_time = finish_time - start_time
 
-    vex_sbom = make_vex(imported_sbom, matcher)
+    # The VEX BOM is expensive to build on full-coverage scans (~9.7M affects
+    # entries, gigabytes of RSS); build it only when something will actually
+    # consume it — a .json.vex output or interactive mode (icsbom#27).
+    want_vex = bool(args.o and args.o.endswith(".json.vex")) or args.interactive
+    vex_sbom = make_vex(imported_sbom, matcher) if want_vex else None
 
     if not args.o:
         print_results(args.file, matcher, parse_time)
