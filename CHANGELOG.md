@@ -59,6 +59,11 @@ systematic false negatives, plus false positives and duplicate parsing:
   severity totals by default (ics-sbom-libs#35).
 - `--allow-incomplete-db` to scan against an incomplete NVD cache
   explicitly (icsbom#21).
+- Report overviews now carry distinct CVE counts (total and per-severity)
+  and the fixed-in-build distinct count, with the per-package sums
+  labeled "CVEs (per package)" — packages sharing a recipe CPE repeat the
+  same CVEs, so the distinct view is the number that represents actual
+  findings (icsbom#23).
 
 ### Changed
 
@@ -73,6 +78,11 @@ systematic false negatives, plus false positives and duplicate parsing:
   README said "recipies", which never matched), and the documented `-t`
   default was wrong — with no pattern, all `.spdx` files are processed
   (icsbom#19).
+- Human-readable tables (console, txt, HTML) cap per-package CVE
+  enumeration at 25 entries by default, summarizing the remainder as
+  "…and N more (severity breakdown)". Counts, severity columns, and
+  totals stay true; CSV and VEX keep complete lists
+  (icsbom#23, ics-sbom-libs#50).
 
 ### Fixed
 
@@ -82,11 +92,11 @@ systematic false negatives, plus false positives and duplicate parsing:
 
 ### Known limitations
 
-- Human-readable reports (txt/HTML) can become very large on
-  full-coverage Yocto scans. A redesign with distinct-CVE summaries and
-  per-package caps is tracked in icsbom#23; the VEX writer rework (which
-  will carry the fixed-in-build notes as `analysis.state=resolved`
-  justifications) is tracked in icsbom#24.
+- Full-coverage Yocto scans still produce large machine-readable outputs:
+  CSV keeps complete per-package lists by design, and the VEX file stays
+  large until the writer rework in icsbom#24 (deduplication plus
+  fixed-in-build notes as `analysis.state=resolved` justifications).
+  Human-readable reports are capped and summarized as of icsbom#23.
 
 ## Earlier releases
 
