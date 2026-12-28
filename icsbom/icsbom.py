@@ -113,7 +113,8 @@ def create_results_overview(input_sbom_file: Path, cve_matcher: CveMatcher, proc
     overview += [
         console_output.format_string("{:<25}".format("Packages Without Issues"), f"{cve_matcher.clean_package_count}")
     ]
-    overview += [console_output.format_string("{:<25}".format("CVEs"), "")]
+    # Per-package sums: the same CVE counts once per affected package.
+    overview += [console_output.format_string("{:<25}".format("CVEs (per package)"), "")]
     overview += [console_output.format_string("Total", f"{cve_matcher.total_cve_count}", left_justify=False)]
 
     vuln_info = cve_matcher.get_severity_info()
@@ -123,6 +124,32 @@ def create_results_overview(input_sbom_file: Path, cve_matcher: CveMatcher, proc
                 f"{severity}", vuln_info[severity], vulnerability_styles[severity].style, left_justify=False
             )
         ]
+
+    # Distinct view: packages sharing a recipe CPE repeat the same CVEs, so the
+    # per-package sums can dwarf the number of actual findings (icsbom#23).
+    distinct: dict[str, str] = {}
+    fixed_distinct: set[str] = set()
+    for result in cve_matcher.result_list:
+        for vuln in result.cve_list:
+            distinct.setdefault(vuln.cve_number, vuln.severity)
+            if vuln.cve_number in result.fixed_cves:
+                fixed_distinct.add(vuln.cve_number)
+
+    distinct_info = {"NONE": 0, "LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 0}
+    for severity in distinct.values():
+        distinct_info[severity] += 1
+
+    overview += [console_output.format_string("{:<25}".format("CVEs (distinct)"), "")]
+    overview += [console_output.format_string("Total", f"{len(distinct)}", left_justify=False)]
+    for severity in distinct_info.keys():
+        overview += [
+            console_output.format_string(
+                f"{severity}", distinct_info[severity], vulnerability_styles[severity].style, left_justify=False
+            )
+        ]
+
+    overview += [console_output.format_string("{:<25}".format("Fixed in build (distinct)"), "")]
+    overview += [console_output.format_string("Total", f"{len(fixed_distinct)}", left_justify=False)]
 
     return Text("\n").join(overview)
 
