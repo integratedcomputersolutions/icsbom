@@ -83,20 +83,33 @@ systematic false negatives, plus false positives and duplicate parsing:
   "…and N more (severity breakdown)". Counts, severity columns, and
   totals stay true; CSV and VEX keep complete lists
   (icsbom#23, ics-sbom-libs#50).
+- VEX output reworked: each distinct CVE is emitted once per analysis
+  state, with affected packages referenced through `affects[]` instead of
+  a full vulnerability copy per package×CVE pair (which projected ~10 GB
+  on a Yocto image). Components carry their primary CPE plus an
+  `ics:additional-cpes` property for the remaining variants.
+  Fixed-in-build CVEs are emitted as `analysis.state=resolved` with
+  justification `code_not_present` and the recipe note as `detail` — the
+  VEX side of icsbom#18 (icsbom#24).
 
 ### Fixed
 
 - False negatives from shared-CPE assignment (ics-sbom-libs#44).
 - Quadruple parsing and inflated counts on new-format Yocto exports
   (ics-sbom-libs#42).
+- VEX build no longer opens an unused database connection and resolves
+  component packages through a name index instead of a linear scan per
+  result (icsbom#24).
 
 ### Known limitations
 
-- Full-coverage Yocto scans still produce large machine-readable outputs:
-  CSV keeps complete per-package lists by design, and the VEX file stays
-  large until the writer rework in icsbom#24 (deduplication plus
-  fixed-in-build notes as `analysis.state=resolved` justifications).
-  Human-readable reports are capped and summarized as of icsbom#23.
+- Full-coverage Yocto scans still produce large machine-readable outputs.
+  Human-readable reports are capped and summarized (icsbom#23); the VEX
+  writer deduplicates vulnerabilities per CVE (icsbom#24), but the
+  per-package `affects[]` edges remain, so a full-image VEX is still
+  expected around 1 GB pretty-printed (measured projection from a subset
+  run) — shrinking that further needs BOM-level grouping or compact
+  serialization (follow-up).
 
 ## Earlier releases
 

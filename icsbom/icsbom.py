@@ -37,7 +37,7 @@ from license_expression import LicenseExpression
 from packageurl import PackageURL
 from cyclonedx.exception import MissingOptionalDependencyException
 from cyclonedx.factory.license import LicenseFactory
-from cyclonedx.model import XsUri
+from cyclonedx.model import Property, XsUri
 
 try:
     # support for cyclonedx 7.x
@@ -53,7 +53,10 @@ from cyclonedx.schema import SchemaVersion
 from cyclonedx.validation.json import JsonStrictValidator
 from cyclonedx.model.vulnerability import (
     BomTarget,
+    ImpactAnalysisJustification,
+    ImpactAnalysisState,
     Vulnerability,
+    VulnerabilityAnalysis,
     VulnerabilityRating,
     VulnerabilityScoreSource,
     VulnerabilitySeverity,
@@ -228,8 +231,6 @@ def make_vex(sbom, matcher):
     Derived from https://cyclonedx-python-library.readthedocs.io/en/latest/examples.html
     """
     lc_factory = LicenseFactory()
-    db = VulnerabilityDatabase()
-    db.process_args(args)
 
     # region build the BOM
     bom = Bom()
@@ -240,15 +241,24 @@ def make_vex(sbom, matcher):
         bom_ref=sbom.creation_info.name if sbom else "simplified-bom",
     )
 
+    packages_by_name = {}
+    if sbom:
+        for package in sbom.packages:
+            packages_by_name.setdefault(package.name, package)
+
+    # One Vulnerability per distinct (CVE, analysis state); packages reference it through
+    # affects[] instead of carrying a full copy (icsbom#24).
+    vulnerabilities = {}
+    affected_refs = {}
+
     for result in matcher.result_list:
         # Need both results with and without CVEs
         component_name = result.name
         component_version = result.version
 
         component: Component
-        if sbom:
-            package = [sbom_package for sbom_package in sbom.packages if sbom_package.name == component_name][0]
-
+        package = packages_by_name.get(component_name) if sbom else None
+        if package is not None:
             component = Component(
                 type=ComponentType.LIBRARY,
                 name=package.name,
@@ -266,10 +276,6 @@ def make_vex(sbom, matcher):
                 )
             if isinstance(package.copyright_text, str):
                 component.copyright = package.copyright_text
-
-            if len(result.cpe_list):
-                component.cpe = result.cpe_list[0]
-
         else:
             component = Component(
                 type=ComponentType.LIBRARY,
@@ -281,32 +287,61 @@ def make_vex(sbom, matcher):
                 bom_ref=component_name + ("@" + component_version if component_version else ""),
                 purl=PackageURL("generic", "ics", component_name, component_version),
             )
+        if result.cpe_list:
+            component.cpe = result.cpe_list[0]
+            if len(result.cpe_list) > 1:
+                component.properties.add(Property(name="ics:additional-cpes", value=",".join(result.cpe_list[1:])))
+
         bom.components.add(component)
         bom.register_dependency(root_component, [component])
 
         if not result.cve_list:
             continue
 
-        # print(f"component: {result.name} ({result.version}), Open Cve's {result.cve_list}")
+        component_ref = component.bom_ref.value
+        # fixed_cves arrives with ics-sbom-libs 2.0.0 (#35); stay compatible with older
+        # libraries instead of crashing the VEX build.
+        fixed_cves = getattr(result, "fixed_cves", None) or {}
         for cve in result.cve_list:
+            # Fixed-in-build CVEs carry the resolved analysis state with the recipe note as
+            # detail; a CVE affecting packages in both states becomes one entry per state,
+            # so no single entry overstates or understates the resolution.
+            state = ImpactAnalysisState.RESOLVED if cve.cve_number in fixed_cves else None
+            key = (cve.cve_number, state)
+            vul = vulnerabilities.get(key)
+            if vul is None:
+                vul = Vulnerability()
+                vul.id = cve.cve_number
+                vul.source = VulnerabilitySource(name=cve.source)
+                vul.cwes = [
+                    int(cwe.split("-")[1]) for cwe in cve.cwes if isinstance(cwe, str) and cwe.startswith("CWE")
+                ]
+                vul.description = cve.description
+                vul.updated = cve.last_modified
+                vul.ratings = [
+                    VulnerabilityRating(
+                        vector=cve.cvss_vector,
+                        score=Decimal.from_float(cve.score),
+                        severity=VulnerabilitySeverity(cve.severity.lower()),
+                        method=VulnerabilityScoreSource.get_from_vector(cve.cvss_vector),
+                    )
+                ]
+                if state is not None:
+                    vul.analysis = VulnerabilityAnalysis(
+                        state=state,
+                        justification=ImpactAnalysisJustification.CODE_NOT_PRESENT,
+                        detail=fixed_cves[cve.cve_number],
+                    )
+                vulnerabilities[key] = vul
+                affected_refs[key] = set()
 
-            vul = Vulnerability()
-            vul.id = cve.cve_number
-            vul.source = VulnerabilitySource(name=cve.source)
-            vul.cwes = [int(cwe.split("-")[1]) for cwe in cve.cwes if isinstance(cwe, str) and cwe.startswith("CWE")]
-            vul.description = cve.description
-            vul.updated = cve.last_modified
-            vul.ratings = [
-                VulnerabilityRating(
-                    vector=cve.cvss_vector,
-                    score=Decimal.from_float(cve.score),
-                    severity=VulnerabilitySeverity(cve.severity.lower()),
-                    method=VulnerabilityScoreSource.get_from_vector(cve.cvss_vector),
-                )
-            ]
+            refs = affected_refs[key]
+            if component_ref not in refs:
+                refs.add(component_ref)
+                vul.affects.add(BomTarget(ref=component_ref, versions=None))
 
-            vul.affects.add(BomTarget(ref=component.bom_ref.value, versions=None))
-            bom.vulnerabilities.add(vul)
+    for vul in vulnerabilities.values():
+        bom.vulnerabilities.add(vul)
 
     return bom
 
