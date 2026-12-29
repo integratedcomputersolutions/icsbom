@@ -8,8 +8,11 @@ on:
     branches: [ main, develop ]
     tags:
       - 'v*'
+  # No branch filter: PRs targeting a feature-branch base (stacked PRs, like
+  # this one) must get checks too — a filtered trigger leaves them checkless
+  # until they are retargeted after sibling merges. main/develop behavior is
+  # unchanged.
   pull_request:
-    branches: [ main, develop ]
 jobs:
   prebuild:
     name: Job Info
