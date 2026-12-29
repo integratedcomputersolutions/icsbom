@@ -135,34 +135,62 @@ VEX_SAMPLE_DEPENDENCIES = 5  # head + tail
 # materializing a BomTarget object per pair — the in-memory graph peaked at ~10 GB on
 # full-coverage scans. One DB per scan (~732 MB measured at 9.7M pairs), deleted at
 # process exit (SIGTERM included) or on the next make_vex: nothing scan-derived persists
-# or is shared between scans. ICS_VEX_SPILL_DIR relocates the spill when the system temp
-# directory is too small (e.g., a container tmpfs).
+# or is shared between scans.
+#
+# Location preference: ICS_VEX_SPILL_DIR (explicit; hard error if unusable) → a
+# vex-spill/ subdirectory of the NVD cache directory (the filesystem holding the
+# multi-GB database has proven room for the spill, and XDG-cache semantics suit
+# ephemeral data; honors --cache_dir/--db_file; falls back with a warning) →
+# the system temp directory.
 _VEX_SPILL = {}
 _VEX_SPILL_BATCH = 20000
 _VEX_SPILL_DIR_ENV = "ICS_VEX_SPILL_DIR"
+_VEX_SPILL_PREFIX = "icsbom-vex-affects-"
+_VEX_SPILL_SUBDIR = "vex-spill"
 _VEX_AFFECTS_BYTES_PER_PAIR = 114  # measured: 9,683,217 refs → 1,090.7 MB pretty-printed
 _VEX_ATEXIT_REGISTERED = False
 _VEX_SPILL_HANDLERS = {}
 
 
-def _vex_spill_open() -> dict:
+def _vex_spill_open(hint_dir=None) -> dict:
     global _VEX_ATEXIT_REGISTERED
     _vex_spill_close()
-    spill_dir = os.environ.get(_VEX_SPILL_DIR_ENV)
-    try:
-        if spill_dir:
-            os.makedirs(spill_dir, exist_ok=True)
-            fd, path = tempfile.mkstemp(prefix="icsbom-vex-affects-", suffix=".sqlite", dir=spill_dir)
-        else:
-            fd, path = tempfile.mkstemp(prefix="icsbom-vex-affects-", suffix=".sqlite")
+
+    def _mkstemp(directory):
+        fd, path = tempfile.mkstemp(prefix=_VEX_SPILL_PREFIX, suffix=".sqlite", dir=directory)
         os.close(fd)
-    except OSError as error:
-        where = f" in '{spill_dir}'" if spill_dir else " in the system temp directory"
-        raise RuntimeError(
-            f"Cannot create the VEX affects spill database{where}: {error}. "
-            f"Full-coverage scans need roughly 1 GB of free space; "
-            f"set {_VEX_SPILL_DIR_ENV} to relocate the spill."
-        ) from error
+        return path
+
+    spill_dir = os.environ.get(_VEX_SPILL_DIR_ENV)
+    path = None
+    if spill_dir:
+        try:
+            os.makedirs(spill_dir, exist_ok=True)
+            path = _mkstemp(spill_dir)
+        except OSError as error:
+            raise RuntimeError(
+                f"Cannot create the VEX affects spill database in '{spill_dir}' ({_VEX_SPILL_DIR_ENV}): "
+                f"{error}. Full-coverage scans need roughly 1 GB of free space; "
+                f"point {_VEX_SPILL_DIR_ENV} somewhere with room."
+            ) from error
+    if path is None and hint_dir is not None:
+        try:
+            scratch = Path(hint_dir) / _VEX_SPILL_SUBDIR
+            os.makedirs(scratch, exist_ok=True)
+            path = _mkstemp(str(scratch))
+        except OSError as error:
+            log.warning(
+                f"VEX affects spill: cannot use '{hint_dir}' ({error}); falling back to the system temp directory."
+            )
+    if path is None:
+        try:
+            path = _mkstemp(None)
+        except OSError as error:
+            raise RuntimeError(
+                f"Cannot create the VEX affects spill database in the system temp directory: {error}. "
+                f"Full-coverage scans need roughly 1 GB of free space; "
+                f"set {_VEX_SPILL_DIR_ENV} or run with a --cache_dir whose filesystem has room."
+            ) from error
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA synchronous=OFF")
     conn.execute(
@@ -397,7 +425,8 @@ def make_vex(sbom, matcher):
     # peaked at ~10 GB on full-coverage scans (icsbom#30).
     vulnerabilities = {}
     db_keys = {}
-    spill = _vex_spill_open()
+    db_path = getattr(matcher, "db_path", None)
+    spill = _vex_spill_open(Path(db_path).parent if db_path else None)
     spill_conn = spill["conn"]
     insert_buffer: list = []
 

@@ -35,9 +35,10 @@ class FakeMatcher:
         self.result_list = results
 
 
-def make_bom(n_packages=3, shared=False):
+def make_bom(n_packages=3, shared=False, db_path=None):
     """Same synthetic fixture as test_vex_validation.py (kept local so the files stay
-    independently runnable)."""
+    independently runnable). db_path, when given, is set on the matcher so the spill
+    colocates with a fake NVD cache directory."""
     results = []
     for i in range(n_packages):
         result = MatchResult(f"pkg{i}", "1.0")
@@ -48,7 +49,10 @@ def make_bom(n_packages=3, shared=False):
             result.cve_list[-1] = mkvuln(f"CVE-2024-{1000 + i}")
         results.append(result)
     results[0].fixed_cves = {"CVE-2024-0001": "recipe pkg0: CVEs fixed: CVE-2024-0001"}
-    return make_vex(None, FakeMatcher(results))
+    matcher = FakeMatcher(results)
+    if db_path is not None:
+        matcher.db_path = db_path
+    return make_vex(None, matcher)
 
 
 def normalize(doc: dict) -> dict:
@@ -169,3 +173,34 @@ def test_sigterm_cleans_spill(tmp_path):
     recorded = path_txt.read_text()
     assert result.returncode == -signal.SIGTERM  # cleanup ran, then default disposition
     assert not os.path.exists(recorded)
+
+
+def test_spill_colocated_with_nvd_db(tmp_path):
+    nvd_dir = tmp_path / "cache" / "icsbom"
+    nvd_dir.mkdir(parents=True)
+    make_bom(2, db_path=nvd_dir / "nvd_v4.0.db")
+    scratch = nvd_dir / "vex-spill"
+    assert ib._VEX_SPILL["path"].startswith(str(scratch))
+    assert scratch.is_dir()
+    ib._vex_spill_close()
+    assert list(scratch.iterdir()) == []  # DB removed; the scratch dir remains
+
+
+def test_spill_bad_hint_falls_back_to_system_temp(tmp_path, caplog):
+    blocker = tmp_path / "afile"
+    blocker.write_text("not a directory")
+    make_bom(2, db_path=blocker / "nvd.db")  # hint's parent path is unusable
+    assert "conn" in ib._VEX_SPILL  # opened anyway, via the fallback
+    assert not ib._VEX_SPILL["path"].startswith(str(tmp_path))
+    assert "falling back" in caplog.text
+    ib._vex_spill_close()
+
+
+def test_spill_dir_env_wins_over_hint(tmp_path, monkeypatch):
+    override = tmp_path / "override"
+    monkeypatch.setenv(ib._VEX_SPILL_DIR_ENV, str(override))
+    nvd_dir = tmp_path / "cache"
+    nvd_dir.mkdir()
+    make_bom(2, db_path=nvd_dir / "nvd.db")
+    assert ib._VEX_SPILL["path"].startswith(str(override))
+    ib._vex_spill_close()

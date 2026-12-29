@@ -84,10 +84,12 @@ systematic false negatives, plus false positives and duplicate parsing:
   SQLite database, and oversized documents are assembled by a streaming
   writer that generates the envelope and each vulnerability separately —
   full-coverage VEX generation no longer materializes millions of
-  in-memory affects objects. The temp database is deleted at process exit
-  (SIGTERM included) and never shared between scans; ICS_VEX_SPILL_DIR
-  relocates it when the system temp directory is too small, such as a
-  container tmpfs (icsbom#30).
+  in-memory affects objects. The temp database lives by default in a
+  `vex-spill/` subdirectory of the NVD cache directory — the filesystem
+  holding the database has proven room for it, and it honors
+  `--cache_dir`/`--db_file` — falling back to the system temp directory;
+  ICS_VEX_SPILL_DIR overrides the location. It is deleted at process exit
+  (SIGTERM included) and never shared between scans (icsbom#30).
 
 ### Fixed
 
