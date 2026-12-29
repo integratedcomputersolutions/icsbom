@@ -209,9 +209,19 @@ def _vex_spill_open(hint_dir=None) -> dict:
 
 def _vex_spill_sigterm_handler(signum, frame):
     # SIGTERM's default disposition kills without running atexit handlers, so clean up
-    # first. SIGINT arrives as KeyboardInterrupt, which unwinds through atexit normally.
+    # first. Then defer to whatever handler was installed before us — an embedding
+    # service's shutdown logic must keep working — and only fall back to the default
+    # disposition (die by signal) when there was no custom handler.
+    # SIGINT arrives as KeyboardInterrupt, which unwinds through atexit normally.
     # SIGKILL cannot be caught — deployments should sweep stray icsbom-vex-affects-* files.
     _vex_spill_close()
+    previous = _VEX_SPILL_HANDLERS.get(signum, signal.SIG_DFL)
+    if previous is signal.SIG_IGN:
+        signal.signal(signum, signal.SIG_IGN)
+        return
+    if callable(previous):
+        previous(signum, frame)
+        return
     signal.signal(signum, signal.SIG_DFL)
     os.kill(os.getpid(), signum)
 

@@ -204,3 +204,28 @@ def test_spill_dir_env_wins_over_hint(tmp_path, monkeypatch):
     make_bom(2, db_path=nvd_dir / "nvd.db")
     assert ib._VEX_SPILL["path"].startswith(str(override))
     ib._vex_spill_close()
+
+
+def test_sigterm_chains_to_previous_handler(tmp_path, monkeypatch):
+    calls = []
+
+    def previous_handler(signum, frame):
+        calls.append(signum)
+
+    # Pretend an embedding service installed its own SIGTERM handler before the first scan.
+    monkeypatch.setattr(ib, "_VEX_SPILL_HANDLERS", {signal.SIGTERM: previous_handler})
+    make_bom(2)
+    path = ib._VEX_SPILL["path"]
+    ib._vex_spill_sigterm_handler(signal.SIGTERM, None)
+    assert calls == [signal.SIGTERM]  # the embedded handler was consulted
+    assert not os.path.exists(path)  # cleanup still happened
+    # This test process is still alive: no default-disposition re-raise occurred.
+
+
+def test_sigterm_respects_ignored_previous(monkeypatch):
+    monkeypatch.setattr(ib, "_VEX_SPILL_HANDLERS", {signal.SIGTERM: signal.SIG_IGN})
+    make_bom(2)
+    path = ib._VEX_SPILL["path"]
+    ib._vex_spill_sigterm_handler(signal.SIGTERM, None)
+    assert not os.path.exists(path)
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN  # ignore semantics preserved
