@@ -73,6 +73,23 @@ systematic false negatives, plus false positives and duplicate parsing:
   README said "recipies", which never matched), and the documented `-t`
   default was wrong — with no pattern, all `.spdx` files are processed
   (icsbom#19).
+- VEX validation is size-gated: documents up to 8 MB are fully validated
+  against the strict CycloneDX 1.5 schema as before; larger documents get a
+  structural sample validated instead (metadata, head/tail components, both
+  vulnerability analysis states, truncated `affects[]`), with the mode
+  logged. `--no-validate` skips validation; `--validate-full` forces it
+  regardless of size. A missing validation dependency now warns and still
+  writes the VEX instead of silently skipping the file (icsbom#29).
+- VEX builds spill (CVE, package) affects pairs to a per-scan temporary
+  SQLite database, and oversized documents are assembled by a streaming
+  writer that generates the envelope and each vulnerability separately —
+  full-coverage VEX generation no longer materializes millions of
+  in-memory affects objects. The temp database lives by default in a
+  `vex-spill/` subdirectory of the NVD cache directory — the filesystem
+  holding the database has proven room for it, and it honors
+  `--cache_dir`/`--db_file` — falling back to the system temp directory;
+  ICS_VEX_SPILL_DIR overrides the location. It is deleted at process exit
+  (SIGTERM included) and never shared between scans (icsbom#30).
 
 ### Fixed
 
