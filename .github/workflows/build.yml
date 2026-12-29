@@ -78,6 +78,8 @@ jobs:
         poetry --version
         poetry config virtualenvs.in-project true
         poetry install -vv
+    - name: Run tests
+      run: poetry run pytest
     - name: Build icsbom
       run: |
         poetry version "${{needs.prebuild.outputs.version}}"
