@@ -7,10 +7,15 @@ Synthetic BOMs only — no NVD database, no network, no real SBOM input.
 
 import json
 import os
+import signal
+import subprocess
 import sys
+import textwrap
 
 # icsbom.icsbom parses CLI arguments at module level; give it a clean argv before import.
 sys.argv = ["icsbom"]
+
+import pytest  # noqa: E402
 
 import icsbom.icsbom as ib  # noqa: E402
 from icsbom.icsbom import make_vex, write_vex  # noqa: E402
@@ -118,3 +123,49 @@ def test_spill_close_removes_db():
     ib._vex_spill_close()
     assert "conn" not in ib._VEX_SPILL and "path" not in ib._VEX_SPILL
     assert not os.path.exists(path)
+
+
+def test_spill_dir_env_honored(tmp_path, monkeypatch):
+    spill_dir = tmp_path / "spill"
+    monkeypatch.setenv(ib._VEX_SPILL_DIR_ENV, str(spill_dir))
+    make_bom(2)
+    assert ib._VEX_SPILL["path"].startswith(str(spill_dir))
+    assert spill_dir.is_dir()  # created on demand
+    ib._vex_spill_close()
+    assert "path" not in ib._VEX_SPILL
+    assert list(spill_dir.iterdir()) == []  # the DB file was removed; the dir stays
+
+
+def test_spill_dir_bad_raises_clear_error(tmp_path, monkeypatch):
+    blocker = tmp_path / "afile"
+    blocker.write_text("not a directory")
+    monkeypatch.setenv(ib._VEX_SPILL_DIR_ENV, str(blocker / "subdir"))
+    with pytest.raises(RuntimeError, match="ICS_VEX_SPILL_DIR"):
+        make_bom(2)
+    assert "conn" not in ib._VEX_SPILL  # nothing half-open after the failure
+
+
+def test_sigterm_cleans_spill(tmp_path):
+    """A scan killed by SIGTERM must not leave its spill DB behind (subprocess: the
+    handler dies by default disposition, so pytest itself is never signalled)."""
+    package_parent = os.path.dirname(os.path.dirname(ib.__file__))
+    path_txt = tmp_path / "recorded-path.txt"
+    script = textwrap.dedent(f"""
+        import os
+        import signal
+        import sys
+
+        sys.argv = ["icsbom"]
+        sys.path.insert(0, {package_parent!r})
+        import icsbom.icsbom as ib
+
+        spill = ib._vex_spill_open()
+        with open({str(path_txt)!r}, "w") as f:
+            f.write(spill["path"])
+        os.kill(os.getpid(), signal.SIGTERM)
+        """)
+    env = {**os.environ, ib._VEX_SPILL_DIR_ENV: str(tmp_path)}
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=180, env=env)
+    recorded = path_txt.read_text()
+    assert result.returncode == -signal.SIGTERM  # cleanup ran, then default disposition
+    assert not os.path.exists(recorded)

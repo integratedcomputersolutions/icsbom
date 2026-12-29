@@ -85,7 +85,9 @@ systematic false negatives, plus false positives and duplicate parsing:
   writer that generates the envelope and each vulnerability separately —
   full-coverage VEX generation no longer materializes millions of
   in-memory affects objects. The temp database is deleted at process exit
-  and never shared between scans (icsbom#30).
+  (SIGTERM included) and never shared between scans; ICS_VEX_SPILL_DIR
+  relocates it when the system temp directory is too small, such as a
+  container tmpfs (icsbom#30).
 
 ### Fixed
 

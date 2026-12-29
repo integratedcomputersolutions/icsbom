@@ -14,6 +14,7 @@ import os
 import sqlite3
 import tempfile
 import atexit
+import signal
 import rlcompleter
 import readline
 
@@ -132,17 +133,36 @@ VEX_SAMPLE_DEPENDENCIES = 5  # head + tail
 # --- VEX affects spill (icsbom#30) --------------------------------------------------
 # (CVE, package) affects pairs spill to a per-scan temporary SQLite database instead of
 # materializing a BomTarget object per pair — the in-memory graph peaked at ~10 GB on
-# full-coverage scans. One DB per scan, deleted at process exit or on the next make_vex:
-# nothing scan-derived persists or is shared between scans.
+# full-coverage scans. One DB per scan (~732 MB measured at 9.7M pairs), deleted at
+# process exit (SIGTERM included) or on the next make_vex: nothing scan-derived persists
+# or is shared between scans. ICS_VEX_SPILL_DIR relocates the spill when the system temp
+# directory is too small (e.g., a container tmpfs).
 _VEX_SPILL = {}
 _VEX_SPILL_BATCH = 20000
+_VEX_SPILL_DIR_ENV = "ICS_VEX_SPILL_DIR"
 _VEX_AFFECTS_BYTES_PER_PAIR = 114  # measured: 9,683,217 refs → 1,090.7 MB pretty-printed
+_VEX_ATEXIT_REGISTERED = False
+_VEX_SPILL_HANDLERS = {}
 
 
 def _vex_spill_open() -> dict:
+    global _VEX_ATEXIT_REGISTERED
     _vex_spill_close()
-    fd, path = tempfile.mkstemp(prefix="icsbom-vex-affects-", suffix=".sqlite")
-    os.close(fd)
+    spill_dir = os.environ.get(_VEX_SPILL_DIR_ENV)
+    try:
+        if spill_dir:
+            os.makedirs(spill_dir, exist_ok=True)
+            fd, path = tempfile.mkstemp(prefix="icsbom-vex-affects-", suffix=".sqlite", dir=spill_dir)
+        else:
+            fd, path = tempfile.mkstemp(prefix="icsbom-vex-affects-", suffix=".sqlite")
+        os.close(fd)
+    except OSError as error:
+        where = f" in '{spill_dir}'" if spill_dir else " in the system temp directory"
+        raise RuntimeError(
+            f"Cannot create the VEX affects spill database{where}: {error}. "
+            f"Full-coverage scans need roughly 1 GB of free space; "
+            f"set {_VEX_SPILL_DIR_ENV} to relocate the spill."
+        ) from error
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA synchronous=OFF")
     conn.execute(
@@ -152,8 +172,30 @@ def _vex_spill_open() -> dict:
     conn.commit()
     _VEX_SPILL["path"] = path
     _VEX_SPILL["conn"] = conn
-    atexit.register(_vex_spill_close)
+    _vex_spill_install_signal_handlers()
+    if not _VEX_ATEXIT_REGISTERED:
+        atexit.register(_vex_spill_close)
+        _VEX_ATEXIT_REGISTERED = True
     return _VEX_SPILL
+
+
+def _vex_spill_sigterm_handler(signum, frame):
+    # SIGTERM's default disposition kills without running atexit handlers, so clean up
+    # first. SIGINT arrives as KeyboardInterrupt, which unwinds through atexit normally.
+    # SIGKILL cannot be caught — deployments should sweep stray icsbom-vex-affects-* files.
+    _vex_spill_close()
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _vex_spill_install_signal_handlers():
+    if _VEX_SPILL_HANDLERS:
+        return
+    try:
+        previous = signal.signal(signal.SIGTERM, _vex_spill_sigterm_handler)
+    except ValueError:
+        return  # not the main thread (e.g., library used from a worker); service-level sweep is the fallback
+    _VEX_SPILL_HANDLERS[signal.SIGTERM] = previous
 
 
 def _vex_spill_close():
