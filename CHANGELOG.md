@@ -96,10 +96,17 @@ systematic false negatives, plus false positives and duplicate parsing:
 - Full-coverage Yocto scans still produce large machine-readable outputs.
   Human-readable reports are capped and summarized (icsbom#23); the VEX
   writer deduplicates vulnerabilities per CVE (icsbom#24), but the
-  per-package `affects[]` edges remain, so a full-image VEX is still
-  expected around 1 GB pretty-printed (measured projection from a subset
-  run) — shrinking that further needs BOM-level grouping or compact
-  serialization (follow-up).
+  per-package `affects[]` edges remain — a full-image VEX measured at
+  1,090.7 MB pretty-printed on the Feb 2024 raspberrypi4-64 export
+  (~9.68M affects entries; the ~1 GB projection from the subset run was
+  confirmed) — shrinking that further needs BOM-level grouping or
+  compact serialization (follow-up).
+- Full-coverage VEX generation is expensive beyond file size: the BOM
+  build peaks at ~10.1 GB RSS / ~5 min (icsbom#30), and strict JSON
+  schema validation runs unconditionally over the whole serialized
+  document before writing — 523 s measured on a 41 MB file, projected
+  to hours at full scale (icsbom#29). The .txt report path is
+  unaffected (194 s / 419 MB peak).
 
 ## Earlier releases
 
