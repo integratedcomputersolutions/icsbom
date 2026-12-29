@@ -80,6 +80,12 @@ systematic false negatives, plus false positives and duplicate parsing:
   logged. `--no-validate` skips validation; `--validate-full` forces it
   regardless of size. A missing validation dependency now warns and still
   writes the VEX instead of silently skipping the file (icsbom#29).
+- VEX builds spill (CVE, package) affects pairs to a per-scan temporary
+  SQLite database, and oversized documents are assembled by a streaming
+  writer that generates the envelope and each vulnerability separately —
+  full-coverage VEX generation no longer materializes millions of
+  in-memory affects objects. The temp database is deleted at process exit
+  and never shared between scans (icsbom#30).
 
 ### Fixed
 

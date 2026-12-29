@@ -10,6 +10,10 @@ import argparse
 import time
 import json
 import copy
+import os
+import sqlite3
+import tempfile
+import atexit
 import rlcompleter
 import readline
 
@@ -124,6 +128,82 @@ VEX_SAMPLE_COMPONENTS = 25  # head + tail
 VEX_SAMPLE_VULNS_PER_STATE = 25  # head + tail, per analysis state
 VEX_SAMPLE_AFFECTS = 5  # refs kept per sampled vulnerability
 VEX_SAMPLE_DEPENDENCIES = 5  # head + tail
+
+# --- VEX affects spill (icsbom#30) --------------------------------------------------
+# (CVE, package) affects pairs spill to a per-scan temporary SQLite database instead of
+# materializing a BomTarget object per pair — the in-memory graph peaked at ~10 GB on
+# full-coverage scans. One DB per scan, deleted at process exit or on the next make_vex:
+# nothing scan-derived persists or is shared between scans.
+_VEX_SPILL = {}
+_VEX_SPILL_BATCH = 20000
+_VEX_AFFECTS_BYTES_PER_PAIR = 114  # measured: 9,683,217 refs → 1,090.7 MB pretty-printed
+
+
+def _vex_spill_open() -> dict:
+    _vex_spill_close()
+    fd, path = tempfile.mkstemp(prefix="icsbom-vex-affects-", suffix=".sqlite")
+    os.close(fd)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA synchronous=OFF")
+    conn.execute(
+        "CREATE TABLE affects ("
+        "vuln_key TEXT NOT NULL, comp_ref TEXT NOT NULL, PRIMARY KEY (vuln_key, comp_ref)) WITHOUT ROWID"
+    )
+    conn.commit()
+    _VEX_SPILL["path"] = path
+    _VEX_SPILL["conn"] = conn
+    atexit.register(_vex_spill_close)
+    return _VEX_SPILL
+
+
+def _vex_spill_close():
+    conn = _VEX_SPILL.pop("conn", None)
+    path = _VEX_SPILL.pop("path", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+    if path and os.path.exists(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _spill_key(cve_number: str, state) -> str:
+    """Stable DB key for one (CVE, analysis state) group."""
+    return f"{cve_number}\x1f{state.value if state is not None else ''}"
+
+
+def _vuln_db_key(vuln) -> str:
+    """DB key derived back from a Vulnerability's own fields."""
+    state_value = ""
+    analysis = getattr(vuln, "analysis", None)
+    if analysis is not None:
+        state_value = getattr(getattr(analysis, "state", None), "value", None) or ""
+    return f"{vuln.id}\x1f{state_value}"
+
+
+def _vuln_refs(conn, vuln_key: str, limit: int | None = None) -> list:
+    query = "SELECT comp_ref FROM affects WHERE vuln_key=? ORDER BY comp_ref"
+    if limit is not None:
+        query += f" LIMIT {int(limit)}"
+    return [row[0] for row in conn.execute(query, (vuln_key,))]
+
+
+def _estimate_vex_mb(conn) -> float:
+    pairs = conn.execute("SELECT COUNT(*) FROM affects").fetchone()[0]
+    return (pairs * _VEX_AFFECTS_BYTES_PER_PAIR + 6 * 1024 * 1024) / 1048576
+
+
+def _materialize_affects(bom: Bom):
+    """Fill every affects[] from the spill DB — for the library whole-document path."""
+    conn = _VEX_SPILL.get("conn")
+    if conn is None:
+        return
+    for vuln in list(bom.vulnerabilities):
+        vuln.affects = [BomTarget(ref=ref, versions=None) for ref in _vuln_refs(conn, _vuln_db_key(vuln))]
 
 
 def create_results_overview(input_sbom_file: Path, cve_matcher: CveMatcher, processing_time: float):
@@ -270,9 +350,14 @@ def make_vex(sbom, matcher):
             packages_by_name.setdefault(package.name, package)
 
     # One Vulnerability per distinct (CVE, analysis state); packages reference it through
-    # affects[] instead of carrying a full copy (icsbom#24).
+    # affects[] instead of carrying a full copy (icsbom#24). The (CVE, package) pairs
+    # themselves spill to a per-scan temporary SQLite DB — a BomTarget per pair in RAM
+    # peaked at ~10 GB on full-coverage scans (icsbom#30).
     vulnerabilities = {}
-    affected_refs = {}
+    db_keys = {}
+    spill = _vex_spill_open()
+    spill_conn = spill["conn"]
+    insert_buffer: list = []
 
     for result in matcher.result_list:
         # Need both results with and without CVEs
@@ -356,12 +441,19 @@ def make_vex(sbom, matcher):
                         detail=fixed_cves[cve.cve_number],
                     )
                 vulnerabilities[key] = vul
-                affected_refs[key] = set()
+                db_keys[key] = _spill_key(cve.cve_number, state)
 
-            refs = affected_refs[key]
-            if component_ref not in refs:
-                refs.add(component_ref)
-                vul.affects.add(BomTarget(ref=component_ref, versions=None))
+            # The PRIMARY KEY (vuln_key, comp_ref) provides the deduplication the
+            # in-memory refs set used to.
+            insert_buffer.append((db_keys[key], component_ref))
+            if len(insert_buffer) >= _VEX_SPILL_BATCH:
+                spill_conn.executemany("INSERT OR IGNORE INTO affects VALUES (?, ?)", insert_buffer)
+                insert_buffer.clear()
+
+    if insert_buffer:
+        spill_conn.executemany("INSERT OR IGNORE INTO affects VALUES (?, ?)", insert_buffer)
+        insert_buffer.clear()
+    spill_conn.commit()
 
     for vul in vulnerabilities.values():
         bom.vulnerabilities.add(vul)
@@ -409,13 +501,19 @@ def _sample_bom(bom: Bom) -> tuple[Bom, str]:
     picked_vulns: list = []
     for group in (unresolved, resolved):
         picked_vulns.extend(head_tail(group, VEX_SAMPLE_VULNS_PER_STATE))
+    conn = _VEX_SPILL.get("conn")
     for vuln in picked_vulns:
         sampled = copy.copy(vuln)
-        affects = list(vuln.affects) if vuln.affects is not None else []
-        if len(affects) > VEX_SAMPLE_AFFECTS:
-            sampled.affects = type(vuln.affects)()
-            for target in affects[:VEX_SAMPLE_AFFECTS]:
-                sampled.affects.add(target)
+        if conn is not None and not vuln.affects:
+            # Spilled build: the pairs live in the temp DB, not the model.
+            refs = _vuln_refs(conn, _vuln_db_key(vuln), limit=VEX_SAMPLE_AFFECTS)
+            sampled.affects = [BomTarget(ref=ref, versions=None) for ref in refs]
+        else:
+            affects = list(vuln.affects) if vuln.affects is not None else []
+            if len(affects) > VEX_SAMPLE_AFFECTS:
+                sampled.affects = type(vuln.affects)()
+                for target in affects[:VEX_SAMPLE_AFFECTS]:
+                    sampled.affects.add(target)
         sample.vulnerabilities.add(sampled)
 
     # Dependencies must not reference components absent from the sample — cyclonedx
@@ -442,8 +540,64 @@ def _sample_bom(bom: Bom) -> tuple[Bom, str]:
     return sample, stats
 
 
+def _stream_write_vex(output_filename: Path, bom: Bom):
+    """Write the VEX document incrementally, with flat memory (icsbom#30).
+
+    The envelope (metadata, components, dependencies, $schema, …) is generated by the
+    library itself with the vulnerabilities temporarily cleared; each vulnerability is
+    then generated through a single-vulnerability Bom wrapper, its affects[] materialized
+    from the spill DB just before serialization and released after. JSON semantics match
+    the library's whole-document output; key order differs (vulnerabilities last).
+    """
+    conn = _VEX_SPILL["conn"]
+    saved_vulns = list(bom.vulnerabilities)
+    bom.vulnerabilities.clear()
+    try:
+        envelope_outputter = JsonV1Dot5(bom)
+        envelope_outputter.generate(force_regeneration=True)
+        envelope = {k: v for k, v in envelope_outputter._bom_json.items() if k != "vulnerabilities"}
+    finally:
+        for vuln in saved_vulns:
+            bom.vulnerabilities.add(vuln)
+
+    with open(output_filename, "w") as f:
+        head = json.dumps(envelope, indent=2)
+        f.write(head[: head.rfind("}")].rstrip())
+        f.write(',\n  "vulnerabilities": [\n')
+        for index, vuln in enumerate(bom.vulnerabilities):
+            vuln.affects = [BomTarget(ref=ref, versions=None) for ref in _vuln_refs(conn, _vuln_db_key(vuln))]
+            single = Bom()
+            single.vulnerabilities.add(vuln)
+            single_outputter = JsonV1Dot5(single)
+            single_outputter.generate(force_regeneration=True)
+            chunk = json.dumps(single_outputter._bom_json["vulnerabilities"][0], indent=2)
+            f.write((" " if index == 0 else ",\n") + chunk.replace("\n", "\n    "))
+            vuln.affects = []
+        f.write("\n  ]\n}\n")
+
+
 def write_vex(output_filename: Path, sbom: Bom):
     # endregion build the BOM
+    conn = _VEX_SPILL.get("conn")
+    no_validate = bool(getattr(args, "no_validate", False))
+    force_full = bool(getattr(args, "validate_full", False))
+    oversized = conn is not None and _estimate_vex_mb(conn) > VEX_FULL_VALIDATE_LIMIT_MB
+
+    if oversized and not force_full:
+        # Whole-document serialization would materialize every affects entry in RAM;
+        # validate a structural sample (icsbom#29) and stream the file instead (#30).
+        if no_validate:
+            log.warning("VEX strict validation skipped (--no-validate).")
+        else:
+            sample, stats = _sample_bom(sbom)
+            payload = JsonV1Dot5(sample).output_as_string(indent=2)
+            mode = f"structural sample of the spilled document — {stats}"
+            if not _validate_payload(payload, mode, sampled=True):
+                return
+        _stream_write_vex(output_filename, sbom)
+        return
+
+    _materialize_affects(sbom)
     my_json_outputter: "JsonOutputter" = JsonV1Dot5(sbom)
     serialized_json = my_json_outputter.output_as_string(indent=2)
 
@@ -451,27 +605,30 @@ def write_vex(output_filename: Path, sbom: Bom):
         with open(output_filename, "w") as f:
             f.write(serialized_json)
 
-    if getattr(args, "no_validate", False):
+    if no_validate:
         log.warning("VEX strict validation skipped (--no-validate).")
         write_file()
         return
 
     size_mb = len(serialized_json) / 1048576  # characters — close enough to MB for the gate
-    sampled = False
-    if getattr(args, "validate_full", False) or size_mb <= VEX_FULL_VALIDATE_LIMIT_MB:
-        payload = serialized_json
-        mode = f"full document ({size_mb:.1f} MB)"
+    if force_full or size_mb <= VEX_FULL_VALIDATE_LIMIT_MB:
+        payload, mode, sampled = serialized_json, f"full document ({size_mb:.1f} MB)", False
     else:
         sample, stats = _sample_bom(sbom)
         payload = JsonV1Dot5(sample).output_as_string(indent=2)
-        mode = f"structural sample of a {size_mb:.1f} MB document — {stats}"
-        sampled = True
+        mode, sampled = f"structural sample of a {size_mb:.1f} MB document — {stats}", True
 
+    if _validate_payload(payload, mode, sampled):
+        write_file()
+
+
+def _validate_payload(payload: str, mode: str, sampled: bool) -> bool:
+    """The icsbom#29 validation gate; True means the caller may write the artifact."""
     try:
         validation_errors = JsonStrictValidator(SchemaVersion.V1_5).validate_str(payload)
         if validation_errors:
             log.error(f"JSON invalid ({mode}) -- ValidationError: {repr(validation_errors)}")
-            return
+            return False
         if sampled:
             log.warning(
                 f"VEX validated against a structural sample only ({mode}); full validation "
@@ -479,12 +636,12 @@ def write_vex(output_filename: Path, sbom: Bom):
             )
         else:
             log.info(f"VEX validated: {mode}.")
-        write_file()
+        return True
     except MissingOptionalDependencyException as error:
-        # The validator is a gate, not a prerequisite: without the optional dependency the
-        # VEX is still written (previously the file was silently skipped), logged loudly here.
+        # The validator is a gate, not a prerequisite: without the optional dependency
+        # the VEX is still written (previously the file was silently skipped), logged loudly here.
         log.warning(f"JSON validation unavailable ({error}); VEX written without validation.")
-        write_file()
+        return True
 
 
 class ReviewCompleter(rlcompleter.Completer):
