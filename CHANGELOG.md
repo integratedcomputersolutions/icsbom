@@ -59,11 +59,6 @@ systematic false negatives, plus false positives and duplicate parsing:
   severity totals by default (ics-sbom-libs#35).
 - `--allow-incomplete-db` to scan against an incomplete NVD cache
   explicitly (icsbom#21).
-- Report overviews now carry distinct CVE counts (total and per-severity)
-  and the fixed-in-build distinct count, with the per-package sums
-  labeled "CVEs (per package)" — packages sharing a recipe CPE repeat the
-  same CVEs, so the distinct view is the number that represents actual
-  findings (icsbom#23).
 
 ### Changed
 
@@ -78,38 +73,27 @@ systematic false negatives, plus false positives and duplicate parsing:
   README said "recipies", which never matched), and the documented `-t`
   default was wrong — with no pattern, all `.spdx` files are processed
   (icsbom#19).
-- Human-readable tables (console, txt, HTML) cap per-package CVE
-  enumeration at 25 entries by default, summarizing the remainder as
-  "…and N more (severity breakdown)". Counts, severity columns, and
-  totals stay true; CSV and VEX keep complete lists
-  (icsbom#23, ics-sbom-libs#50).
-- VEX output reworked: each distinct CVE is emitted once per analysis
-  state, with affected packages referenced through `affects[]` instead of
-  a full vulnerability copy per package×CVE pair (which projected ~10 GB
-  on a Yocto image). Components carry their primary CPE plus an
-  `ics:additional-cpes` property for the remaining variants.
-  Fixed-in-build CVEs are emitted as `analysis.state=resolved` with
-  justification `code_not_present` and the recipe note as `detail` — the
-  VEX side of icsbom#18 (icsbom#24).
+- VEX validation is size-gated: documents up to 8 MB are fully validated
+  against the strict CycloneDX 1.5 schema as before; larger documents get a
+  structural sample validated instead (metadata, head/tail components, both
+  vulnerability analysis states, truncated `affects[]`), with the mode
+  logged. `--no-validate` skips validation; `--validate-full` forces it
+  regardless of size. A missing validation dependency now warns and still
+  writes the VEX instead of silently skipping the file (icsbom#29).
 
 ### Fixed
 
 - False negatives from shared-CPE assignment (ics-sbom-libs#44).
 - Quadruple parsing and inflated counts on new-format Yocto exports
   (ics-sbom-libs#42).
-- VEX build no longer opens an unused database connection and resolves
-  component packages through a name index instead of a linear scan per
-  result (icsbom#24).
 
 ### Known limitations
 
-- Full-coverage Yocto scans still produce large machine-readable outputs.
-  Human-readable reports are capped and summarized (icsbom#23); the VEX
-  writer deduplicates vulnerabilities per CVE (icsbom#24), but the
-  per-package `affects[]` edges remain, so a full-image VEX is still
-  expected around 1 GB pretty-printed (measured projection from a subset
-  run) — shrinking that further needs BOM-level grouping or compact
-  serialization (follow-up).
+- Human-readable reports (txt/HTML) can become very large on
+  full-coverage Yocto scans. A redesign with distinct-CVE summaries and
+  per-package caps is tracked in icsbom#23; the VEX writer rework (which
+  will carry the fixed-in-build notes as `analysis.state=resolved`
+  justifications) is tracked in icsbom#24.
 
 ## Earlier releases
 

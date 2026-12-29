@@ -9,6 +9,7 @@ import logging
 import argparse
 import time
 import json
+import copy
 import rlcompleter
 import readline
 
@@ -83,6 +84,18 @@ parser.add_argument(
     "-i", "--interactive", action="store_true", help="run interactively after matching to view cve data"
 )
 parser.add_argument("-s", "--skip-db-update", action="store_true", help="Skip database update")
+vex_validation = parser.add_mutually_exclusive_group()
+vex_validation.add_argument(
+    "--no-validate",
+    action="store_true",
+    help="Skip strict JSON schema validation of VEX output entirely (fastest; not recommended)",
+)
+vex_validation.add_argument(
+    "--validate-full",
+    action="store_true",
+    help="Force full strict validation of VEX output regardless of size. Default: documents up to 8 MB are "
+    "fully validated; larger documents get a structural sample validated instead (icsbom#29)",
+)
 parser.add_argument(
     "-l",
     "--lookup",
@@ -101,6 +114,16 @@ args = parser.parse_args()
 
 logging.basicConfig(level=logging_setup.handle_log_arg(args), force=True)
 log = logging.getLogger(script_name)
+
+# Strict JSON-schema validation of the serialized VEX is super-linear in document size
+# (measured 2026-12-28: 17 s at 3.2 MB, 523 s at 41 MB — hours projected at the ~1.1 GB
+# full-coverage size). Large documents get a structural sample validated instead, and
+# serializer-regression coverage lives in the test suite (icsbom#29).
+VEX_FULL_VALIDATE_LIMIT_MB = 8
+VEX_SAMPLE_COMPONENTS = 25  # head + tail
+VEX_SAMPLE_VULNS_PER_STATE = 25  # head + tail, per analysis state
+VEX_SAMPLE_AFFECTS = 5  # refs kept per sampled vulnerability
+VEX_SAMPLE_DEPENDENCIES = 5  # head + tail
 
 
 def create_results_overview(input_sbom_file: Path, cve_matcher: CveMatcher, processing_time: float):
@@ -346,21 +369,122 @@ def make_vex(sbom, matcher):
     return bom
 
 
+def _ref_value(ref) -> str:
+    """Plain string for a BomRef-or-str reference."""
+    return ref.value if hasattr(ref, "value") else str(ref)
+
+
+def _sample_bom(bom: Bom) -> tuple[Bom, str]:
+    """Build a small structural sample of ``bom`` for validating oversized VEX output.
+
+    The sample exercises every serializer path the full document uses — metadata,
+    head/tail components, head/tail vulnerabilities of each analysis state, and
+    head/tail dependencies, with ``affects[]`` truncated. The original BOM is never
+    mutated: sampled vulnerabilities are shallow copies with freshly built truncated
+    affects sets.
+    """
+    sample = Bom()
+    try:
+        sample.metadata = copy.copy(bom.metadata)
+    except Exception:  # metadata is optional structure; the sample degrades gracefully
+        pass
+
+    def head_tail(items: list, count: int) -> list:
+        if len(items) <= count:
+            return list(items)
+        return list(items[:count]) + list(items[-count:])
+
+    components = list(bom.components)
+    picked_components = head_tail(components, VEX_SAMPLE_COMPONENTS)
+    for component in picked_components:
+        sample.components.add(component)
+
+    unresolved: list = []
+    resolved: list = []
+    for vuln in bom.vulnerabilities:
+        if getattr(vuln, "analysis", None) is not None:
+            resolved.append(vuln)
+        else:
+            unresolved.append(vuln)
+    picked_vulns: list = []
+    for group in (unresolved, resolved):
+        picked_vulns.extend(head_tail(group, VEX_SAMPLE_VULNS_PER_STATE))
+    for vuln in picked_vulns:
+        sampled = copy.copy(vuln)
+        affects = list(vuln.affects) if vuln.affects is not None else []
+        if len(affects) > VEX_SAMPLE_AFFECTS:
+            sampled.affects = type(vuln.affects)()
+            for target in affects[:VEX_SAMPLE_AFFECTS]:
+                sampled.affects.add(target)
+        sample.vulnerabilities.add(sampled)
+
+    # Dependencies must not reference components absent from the sample — cyclonedx
+    # enforces referential integrity there (unlike affects refs) — so keep only
+    # fully covered entries, up to the sample cap.
+    dependencies = list(bom.dependencies)
+    sampled_refs = {_ref_value(component.bom_ref) for component in picked_components}
+    picked_dependencies = []
+    for dependency in dependencies:
+        refs = {_ref_value(dependency.ref)} | {_ref_value(d) for d in dependency.dependencies or []}
+        if refs <= sampled_refs:
+            picked_dependencies.append(dependency)
+            if len(picked_dependencies) >= VEX_SAMPLE_DEPENDENCIES:
+                break
+    for dependency in picked_dependencies:
+        sample.dependencies.add(dependency)
+
+    stats = (
+        f"{len(picked_components)}/{len(components)} components, "
+        f"{len(picked_vulns)}/{len(unresolved) + len(resolved)} vulnerabilities "
+        f"({len(resolved)} resolved-state), "
+        f"{len(picked_dependencies)}/{len(dependencies)} dependencies"
+    )
+    return sample, stats
+
+
 def write_vex(output_filename: Path, sbom: Bom):
     # endregion build the BOM
     my_json_outputter: "JsonOutputter" = JsonV1Dot5(sbom)
     serialized_json = my_json_outputter.output_as_string(indent=2)
-    my_json_validator = JsonStrictValidator(SchemaVersion.V1_5)
-    try:
-        validation_errors = my_json_validator.validate_str(serialized_json)
-        if validation_errors:
-            log.error(f"JSON invalid -- ValidationError: {repr(validation_errors)}")
-            return
-        # print(serialized_json)
+
+    def write_file():
         with open(output_filename, "w") as f:
             f.write(serialized_json)
+
+    if getattr(args, "no_validate", False):
+        log.warning("VEX strict validation skipped (--no-validate).")
+        write_file()
+        return
+
+    size_mb = len(serialized_json) / 1048576  # characters — close enough to MB for the gate
+    sampled = False
+    if getattr(args, "validate_full", False) or size_mb <= VEX_FULL_VALIDATE_LIMIT_MB:
+        payload = serialized_json
+        mode = f"full document ({size_mb:.1f} MB)"
+    else:
+        sample, stats = _sample_bom(sbom)
+        payload = JsonV1Dot5(sample).output_as_string(indent=2)
+        mode = f"structural sample of a {size_mb:.1f} MB document — {stats}"
+        sampled = True
+
+    try:
+        validation_errors = JsonStrictValidator(SchemaVersion.V1_5).validate_str(payload)
+        if validation_errors:
+            log.error(f"JSON invalid ({mode}) -- ValidationError: {repr(validation_errors)}")
+            return
+        if sampled:
+            log.warning(
+                f"VEX validated against a structural sample only ({mode}); full validation "
+                f"skipped due to size — use --validate-full to force it (icsbom#29)."
+            )
+        else:
+            log.info(f"VEX validated: {mode}.")
+        write_file()
     except MissingOptionalDependencyException as error:
-        log.error(f"JSON-validation was skipped due to {error}")
+        # The validator is a gate, not a prerequisite: without the optional dependency the
+        # VEX is still written (previously the file was silently skipped), logged loudly here.
+        log.warning(f"JSON validation unavailable ({error}); VEX written without validation.")
+        write_file()
 
 
 class ReviewCompleter(rlcompleter.Completer):
