@@ -73,20 +73,40 @@ systematic false negatives, plus false positives and duplicate parsing:
   README said "recipies", which never matched), and the documented `-t`
   default was wrong — with no pattern, all `.spdx` files are processed
   (icsbom#19).
+- VEX output reworked: each distinct CVE is emitted once per analysis
+  state, with affected packages referenced through `affects[]` instead of
+  a full vulnerability copy per package×CVE pair (which projected ~10 GB
+  on a Yocto image). Components carry their primary CPE plus an
+  `ics:additional-cpes` property for the remaining variants.
+  Fixed-in-build CVEs are emitted as `analysis.state=resolved` with
+  justification `code_not_present` and the recipe note as `detail` — the
+  VEX side of icsbom#18 (icsbom#24).
 
 ### Fixed
 
 - False negatives from shared-CPE assignment (ics-sbom-libs#44).
 - Quadruple parsing and inflated counts on new-format Yocto exports
   (ics-sbom-libs#42).
+- VEX build no longer opens an unused database connection and resolves
+  component packages through a name index instead of a linear scan per
+  result (icsbom#24).
 
 ### Known limitations
 
-- Human-readable reports (txt/HTML) can become very large on
-  full-coverage Yocto scans. A redesign with distinct-CVE summaries and
-  per-package caps is tracked in icsbom#23; the VEX writer rework (which
-  will carry the fixed-in-build notes as `analysis.state=resolved`
-  justifications) is tracked in icsbom#24.
+- Full-coverage Yocto scans still produce large machine-readable outputs.
+  Human-readable reports are capped and summarized (icsbom#23); the VEX
+  writer deduplicates vulnerabilities per CVE (icsbom#24), but the
+  per-package `affects[]` edges remain — a full-image VEX measured at
+  1,090.7 MB pretty-printed on the Feb 2024 raspberrypi4-64 export
+  (~9.68M affects entries; the ~1 GB projection from the subset run was
+  confirmed) — shrinking that further needs BOM-level grouping or
+  compact serialization (follow-up).
+- Full-coverage VEX generation is expensive beyond file size: the BOM
+  build peaks at ~10.1 GB RSS / ~5 min (icsbom#30), and strict JSON
+  schema validation runs unconditionally over the whole serialized
+  document before writing — 523 s measured on a 41 MB file, projected
+  to hours at full scale (icsbom#29). The .txt report path is
+  unaffected (194 s / 419 MB peak).
 
 ## Earlier releases
 
